@@ -1,0 +1,88 @@
+#
+# Reusable workflow: post-build smoke test for the erpl_tunnel redirect stub (LOAD must fail, naming quack_tunnel).
+#
+
+name: Extension Smoke Test
+
+on:
+  workflow_call:
+    inputs:
+      extension_name:
+        required: true
+        type: string
+      duckdb_version:
+        required: true
+        type: string
+      exclude_archs:
+        required: false
+        type: string
+        default: ""
+      artifact_postfix:
+        required: false
+        type: string
+        default: ""
+
+jobs:
+  select-archs:
+    name: Select architectures
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.filter.outputs.matrix }}
+      any: ${{ steps.filter.outputs.any }}
+    steps:
+      - id: filter
+        shell: bash
+        env:
+          EXCLUDE_ARCHS: ${{ inputs.exclude_archs }}
+        run: |
+          set -euo pipefail
+          all='[{"arch":"linux_amd64","runner":"ubuntu-24.04"},
+                {"arch":"osx_arm64","runner":"macos-latest"},
+                {"arch":"windows_amd64","runner":"windows-latest"}]'
+          excluded=";${EXCLUDE_ARCHS};"
+          matrix=$(echo "$all" | jq -c --arg ex "$excluded" \
+            '[.[] | . as $e | select(($ex | contains(";" + $e.arch + ";")) | not)]')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          if [ "$(echo "$matrix" | jq 'length')" -gt 0 ]; then
+            echo "any=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "any=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Smoke-testing: $matrix"
+
+  smoke-test:
+    name: Smoke test (${{ matrix.arch }})
+    needs: select-archs
+    if: needs.select-archs.outputs.any == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.select-archs.outputs.matrix) }}
+    timeout-minutes: 15
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download extension artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.extension_name }}-${{ inputs.duckdb_version }}-extension-${{ matrix.arch }}${{ inputs.artifact_postfix }}
+          path: ./extension_artifact
+
+      - name: Run smoke test (Linux / macOS)
+        if: runner.os != 'Windows'
+        run: |
+          EXTENSION_PATH="$(pwd)/extension_artifact/${{ inputs.extension_name }}.duckdb_extension"
+          python3 scripts/smoke_test.py \
+            "${EXTENSION_PATH}" \
+            "${{ inputs.duckdb_version }}" \
+            "${{ matrix.arch }}"
+
+      - name: Run smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ext = Join-Path $PWD "extension_artifact\${{ inputs.extension_name }}.duckdb_extension"
+          python scripts/smoke_test.py "$ext" "${{ inputs.duckdb_version }}" "${{ matrix.arch }}"
